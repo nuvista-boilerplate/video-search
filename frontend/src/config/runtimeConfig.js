@@ -64,15 +64,22 @@ class RuntimeConfig {
     
     try {
       console.log('📡 Fetching configuration from /config.json...');
-      
+
+      // Avoid a blank screen if this request hangs (e.g., bad network / misconfigured CDN).
+      const controller = new AbortController();
+      const timeoutMs = 8000;
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
       const response = await fetch('/config.json', {
         method: 'GET',
+        signal: controller.signal,
         headers: {
           'Cache-Control': 'no-cache, no-store, must-revalidate',
           'Pragma': 'no-cache',
           'Expires': '0'
         }
       });
+      clearTimeout(timeoutId);
 
       if (!response.ok) {
         if (response.status === 404) {
@@ -100,6 +107,15 @@ class RuntimeConfig {
       return config;
 
     } catch (error) {
+      if (error?.name === 'AbortError') {
+        const msg = `Timed out after ${8000}ms fetching /config.json`;
+        if (isDevelopment) {
+          console.log(`⚠️ ${msg}, using development fallback`);
+          return this._getDevelopmentConfig();
+        }
+        console.error('❌ Failed to load configuration in production:', msg);
+        throw new Error(msg);
+      }
       if (isDevelopment) {
         console.log('⚠️ Failed to load config.json in development, using fallback');
         console.log(`  - Error: ${error.message}`);
@@ -119,7 +135,8 @@ class RuntimeConfig {
     console.log('🔧 Using development configuration');
     console.log('⚠️ WARNING: Using localhost backend. For deployed backend, ensure config.json is generated with CloudFormation stack output.');
     return {
-      backendUrl: 'http://localhost:8000',
+      // Use 127.0.0.1 instead of localhost to avoid IPv6 (::1) resolution issues on some Windows setups
+      backendUrl: 'http://127.0.0.1:8000',
       apiVersion: 'v1',
       environment: 'development',
       features: {

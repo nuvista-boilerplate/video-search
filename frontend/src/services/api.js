@@ -1,5 +1,6 @@
 import axios from 'axios';
 import runtimeConfig from '../config/runtimeConfig.js';
+import { getAccessToken } from "../auth/loginSession.js";
 
 /**
  * API Service for Video Search Application
@@ -43,6 +44,11 @@ const getBackendUrl = async () => {
     console.error('❌ Failed to load configuration:', error.message);
     throw new Error(`Configuration error: ${error.message}`);
   }
+};
+
+const getAuthHeaders = () => {
+  const token = getAccessToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
 };
 
 // Old searchClips - commented out
@@ -132,6 +138,7 @@ export const searchClips = async (query, topK = 10, searchType = 'vector', image
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        ...getAuthHeaders(),
       },
       body: JSON.stringify(requestBody),
     });
@@ -246,6 +253,7 @@ export const searchClipsMarengo3 = async (query = null, topK = 10, searchType = 
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        ...getAuthHeaders(),
       },
       body: JSON.stringify(requestBody),
     });
@@ -321,6 +329,7 @@ export const listAllVideos = async () => {
       method: 'GET',
       headers: {
         'Content-Type': 'application/json',
+        ...getAuthHeaders(),
       }
     });
     let data = await response.json();
@@ -347,6 +356,7 @@ export const getPresignedUploadUrl = async (filename, fileSize) => {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        ...getAuthHeaders(),
       }
     });
     
@@ -399,6 +409,7 @@ export const completeMultipartUpload = async (uploadData) => {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        ...getAuthHeaders(),
       },
       body: JSON.stringify({
         uploadId,

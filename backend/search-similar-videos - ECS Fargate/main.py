@@ -1,4 +1,5 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import json
 import boto3
 import os
@@ -13,6 +14,10 @@ from typing import List, Dict, Optional, Any
 from pydantic import BaseModel
 import uvicorn
 from fastapi.middleware.cors import CORSMiddleware
+from jose import JWTError, jwt  # type: ignore
+from pymongo import MongoClient  # type: ignore
+from pymongo.errors import PyMongoError  # type: ignore
+from passlib.context import CryptContext  # type: ignore
 
 
 # Configure logging
@@ -20,7 +25,15 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(name=__name__)
 
 
-app = FastAPI(title="Video Search Service", version="1.0.0", docs_url=None, redoc_url=None, openapi_url=None, swagger_ui_oauth2_redirect_url= None)
+_enable_docs = os.environ.get("ENABLE_DOCS", "true").strip().lower() in {"1", "true", "yes", "y", "on"}
+
+app = FastAPI(
+    title="Video Search Service",
+    version="1.0.0",
+    docs_url="/docs" if _enable_docs else None,
+    redoc_url="/redoc" if _enable_docs else None,
+    openapi_url="/openapi.json" if _enable_docs else None,
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -29,6 +42,201 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# =========================
+# Auth (JWT)
+# =========================
+
+JWT_SECRET = os.environ.get("JWT_SECRET", "").strip()
+JWT_ISSUER = os.environ.get("JWT_ISSUER", "video-search").strip()
+JWT_AUDIENCE = os.environ.get("JWT_AUDIENCE", "video-search-ui").strip()
+JWT_EXPIRES_MINUTES = int(os.environ.get("JWT_EXPIRES_MINUTES", "480"))
+
+DOCDB_AUTH_TIMEOUT_SECONDS = int(os.environ.get("DOCDB_AUTH_TIMEOUT_SECONDS", "8"))
+
+_DOCDB_DEFAULT_DB = "video_search"
+_DOCDB_DEFAULT_USERS_COLLECTION = "users"
+
+# Local/dev auth mode (bypass DocumentDB)
+AUTH_DEV_MODE = os.environ.get("AUTH_DEV_MODE", "false").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "y",
+    "on",
+}
+AUTH_DEV_USERNAME = os.environ.get("AUTH_DEV_USERNAME", "").strip()
+AUTH_DEV_PASSWORD = os.environ.get("AUTH_DEV_PASSWORD", "").strip()
+AUTH_DEV_EMAIL = os.environ.get("AUTH_DEV_EMAIL", "").strip()
+
+_bearer = HTTPBearer(auto_error=False)
+_pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+_docdb_client: Optional[MongoClient] = None
+_docdb_client_uri: Optional[str] = None
+
+
+def get_docdb_settings() -> tuple[str, str, str]:
+    """
+    Read DocumentDB settings from the *current* process environment.
+    (Important for reload/dev setups where env can differ between processes.)
+    """
+    uri = (
+        os.environ.get("DOCDB_URI")
+    ).strip()
+    if not uri:
+        raise HTTPException(status_code=500, detail="DocumentDB not configured (DOCDB_URI missing)")
+
+    db = os.environ.get("DOCDB_DB", _DOCDB_DEFAULT_DB).strip() or _DOCDB_DEFAULT_DB
+    users_collection = (
+        os.environ.get("DOCDB_USERS_COLLECTION", _DOCDB_DEFAULT_USERS_COLLECTION).strip()
+        or _DOCDB_DEFAULT_USERS_COLLECTION
+    )
+    return uri, db, users_collection
+
+
+def get_docdb_client() -> MongoClient:
+    global _docdb_client, _docdb_client_uri
+    uri, _db, _users_collection = get_docdb_settings()
+    if _docdb_client is not None and _docdb_client_uri == uri:
+        return _docdb_client
+    _docdb_client_uri = uri
+    _docdb_client = MongoClient(
+        uri,
+        serverSelectionTimeoutMS=5000,
+        connectTimeoutMS=5000,
+        socketTimeoutMS=5000,
+    )
+    return _docdb_client
+
+
+def verify_password(plain_password: str, password_hash: str) -> bool:
+    try:
+        return _pwd_context.verify(plain_password, password_hash)
+    except Exception:
+        return False
+
+
+def _require_jwt_config() -> None:
+    if not JWT_SECRET:
+        raise HTTPException(status_code=500, detail="JWT not configured (JWT_SECRET missing)")
+
+
+def _create_access_token(subject: str) -> str:
+    _require_jwt_config()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    exp = now + datetime.timedelta(minutes=JWT_EXPIRES_MINUTES)
+    payload = {
+        "iss": JWT_ISSUER,
+        "aud": JWT_AUDIENCE,
+        "sub": subject,
+        "iat": int(now.timestamp()),
+        "exp": int(exp.timestamp()),
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm="HS256")
+
+
+def require_auth(
+    creds: Optional[HTTPAuthorizationCredentials] = Depends(_bearer),
+) -> Dict[str, Any]:
+    _require_jwt_config()
+    if creds is None or not creds.credentials:
+        raise HTTPException(status_code=401, detail="Missing bearer token")
+
+    try:
+        return jwt.decode(
+            creds.credentials,
+            JWT_SECRET,
+            algorithms=["HS256"],
+            issuer=JWT_ISSUER,
+            audience=JWT_AUDIENCE,
+        )
+    except JWTError:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class LoginResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: Dict[str, str]
+
+
+@app.post("/auth/login", response_model=LoginResponse)
+async def auth_login(body: LoginRequest):
+    username = str(body.username).strip()
+    if not username or not body.password:
+        raise HTTPException(status_code=400, detail="username and password are required")
+
+    # Fast path: local/dev auth that bypasses DocumentDB entirely.
+    if AUTH_DEV_MODE:
+        if not AUTH_DEV_USERNAME or not AUTH_DEV_PASSWORD:
+            raise HTTPException(
+                status_code=500,
+                detail="Auth dev mode enabled but AUTH_DEV_USERNAME/AUTH_DEV_PASSWORD not set",
+            )
+        if username != AUTH_DEV_USERNAME or body.password != AUTH_DEV_PASSWORD:
+            raise HTTPException(status_code=401, detail="Invalid username or password")
+
+        dev_user = {
+            "username": AUTH_DEV_USERNAME,
+            "email": AUTH_DEV_EMAIL or "",
+        }
+        token = _create_access_token(subject=AUTH_DEV_USERNAME)
+        return LoginResponse(access_token=token, user=dev_user)
+
+    def _docdb_check(username_value: str, plain_password: str) -> Dict[str, str]:
+        client = get_docdb_client()
+        _uri, db_name, users_collection_name = get_docdb_settings()
+        # Force early connection error if misconfigured/unreachable
+        client.admin.command("ping")
+
+        db = client[db_name]
+        users = db[users_collection_name]
+        doc = users.find_one({"username": username_value})
+        if not doc:
+            # Backward-compat: allow logging in with email while we migrate
+            doc = users.find_one({"email": username_value})
+        if not doc:
+            raise HTTPException(status_code=401, detail="Invalid username or password")
+
+        password_hash = doc.get("password_hash") or doc.get("passwordHash")
+        if not isinstance(password_hash, str) or not password_hash:
+            raise HTTPException(status_code=401, detail="Invalid username or password")
+
+        if not verify_password(plain_password, password_hash):
+            raise HTTPException(status_code=401, detail="Invalid username or password")
+        return {
+            "username": str(doc.get("username") or username_value),
+            "email": str(doc.get("email") or ""),
+        }
+
+    try:
+        user_info = await asyncio.wait_for(
+            asyncio.to_thread(_docdb_check, username, body.password),
+            timeout=DOCDB_AUTH_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=503, detail="Auth service timed out")
+    except HTTPException:
+        raise
+    except PyMongoError as e:
+        logger.error(f"DocumentDB auth error: {e}", exc_info=True)
+        raise HTTPException(status_code=503, detail="Auth service unavailable")
+    except Exception as e:
+        # Surface the underlying error in dev to make debugging easier.
+        logger.error(f"Unexpected auth error: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Auth service error: {type(e).__name__}: {e}",
+        )
+
+    token = _create_access_token(subject=username)
+    return LoginResponse(access_token=token, user=user_info)
 
 # CHANGE 1: Updated index name to consolidated index
 INDEX_NAME = "video_clips_3_lucene"
@@ -138,7 +346,7 @@ TEXT_KEYWORDS = [
 
 
 # Initialize clients at startup
-opensearch_client: OpenSearch
+opensearch_client: Optional[OpenSearch] = None
 bedrock_runtime = None
 s3_client = None
 vector_pipeline_exists = False
@@ -150,9 +358,25 @@ async def startup_event():
     """Initialize clients and pipelines on application startup"""
     global opensearch_client, bedrock_runtime, s3_client, vector_pipeline_exists, hybrid_pipeline_exists
 
+    strict_startup = os.environ.get("STRICT_STARTUP", "true").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "y",
+        "on",
+    }
+
+    # Allow the app to start for /auth/login even if search isn't configured.
+    # This is especially helpful for local dev where OPENSEARCH config isn't present.
+    if not os.environ.get("OPENSEARCH_CLUSTER_HOST"):
+        logger.warning(
+            "OPENSEARCH_CLUSTER_HOST is not set; skipping search initialization. "
+            "Search/list/upload endpoints will return 503 until configured."
+        )
+        return
+
     try:
         logger.info("Initializing clients...")
-        # logger.info("1")
         opensearch_client = get_opensearch_client()
         bedrock_runtime = boto3.client("bedrock-runtime", region_name="us-east-1")
         s3_client = boto3.client("s3", region_name="us-east-1")
@@ -162,21 +386,25 @@ async def startup_event():
         vector_pipeline_exists = _create_vector_search_pipeline(opensearch_client)
         _create_vector_search_pipeline_3_vector(opensearch_client)
 
-        # # Create intent-based pipelines for Marengo 3
-        # logger.info("Creating intent-based search pipelines...")
-        # _create_intent_based_pipelines(opensearch_client)
-
         # Create combination pipelines for Marengo 3 (7 search options)
         logger.info("Creating combination search pipelines for Marengo 3...")
         _create_combination_pipelines(opensearch_client)
 
-        # logger.info("Configuring S3 CORS policy...")
-        # _configure_s3_cors(s3_client)
-
         logger.info("✓ All clients and pipelines initialized successfully")
     except Exception as e:
         logger.error(f"✗ Startup initialization failed: {e}", exc_info=True)
-        raise
+        opensearch_client = None
+        bedrock_runtime = None
+        s3_client = None
+        vector_pipeline_exists = False
+        hybrid_pipeline_exists = False
+        if strict_startup:
+            raise
+
+
+def ensure_search_ready() -> None:
+    if opensearch_client is None or bedrock_runtime is None or s3_client is None:
+        raise HTTPException(status_code=503, detail="Search service not initialized")
 
 
 class SearchRequest(BaseModel):
@@ -217,13 +445,14 @@ async def health_check():
 
 
 @app.post("/search", response_model=SearchResponse)
-async def search_videos(request: SearchRequest):
+async def search_videos(request: SearchRequest, _auth: Dict[str, Any] = Depends(require_auth)):
     """
     Unified search endpoint - handles both text and image searches
     - Text search: Uses query_text with specified search_type
     - Image search: Uses image_base64, generates embedding, performs image-specific search
     """
     try:
+        ensure_search_ready()
         query_text = request.query_text
         image_base64 = request.image_base64
         top_k = request.top_k
@@ -340,7 +569,7 @@ async def search_videos(request: SearchRequest):
 
 
 @app.post("/search-3", response_model=SearchResponse)
-async def search_videos_marengo3(request: SearchRequest):
+async def search_videos_marengo3(request: SearchRequest, _auth: Dict[str, Any] = Depends(require_auth)):
     """
     Marengo 3 unified search endpoint with intent classification
     - Text only: Classifies intent first, then generates embedding via Marengo 3
@@ -354,6 +583,7 @@ async def search_videos_marengo3(request: SearchRequest):
     - BALANCED: Use all three with balanced weights
     """
     try:
+        ensure_search_ready()
         query_text = request.query_text
         image_base64 = request.image_base64
         top_k = request.top_k
@@ -398,6 +628,7 @@ async def search_videos_marengo3(request: SearchRequest):
         classified_intent = None
         query_embedding = None
 
+        
         # COMMENTED OUT: Intent classification temporarily disabled
         if query_text and not image_base64 and search_type == "vector":
             # For text-only vector search: Run BOTH intent classification and embedding generation in parallel
@@ -554,12 +785,13 @@ async def search_videos_marengo3(request: SearchRequest):
 
 
 @app.get("/list", response_model=VideosListResponse)
-async def list_all_videos():
+async def list_all_videos(_auth: Dict[str, Any] = Depends(require_auth)):
     """
     Get all unique videos from the OpenSearch index
     Returns video metadata including S3 paths and clip counts
     """
     try:
+        ensure_search_ready()
         # Get all unique videos from OpenSearch
         videos = get_all_unique_videos(opensearch_client)
 
@@ -589,13 +821,18 @@ async def list_all_videos():
 
 
 @app.post("/generate-upload-presigned-url")
-async def generate_upload_url(filename: str, file_size: int = None):
+async def generate_upload_url(
+    filename: str,
+    file_size: int = None,
+    _auth: Dict[str, Any] = Depends(require_auth),
+):
     """
     Generate presigned URLs for S3 upload from frontend
     - For files < 100MB: Single PUT upload
     - For files >= 100MB: Multipart upload with multiple presigned URLs
     """
     try:
+        ensure_search_ready()
         # Check if s3_client is initialized
         if s3_client is None:
             raise HTTPException(
@@ -701,11 +938,14 @@ class CompleteMultipartRequest(BaseModel):
 
 
 @app.post("/complete-multipart-upload")
-async def complete_multipart_upload(request: CompleteMultipartRequest):
+async def complete_multipart_upload(
+    request: CompleteMultipartRequest, _auth: Dict[str, Any] = Depends(require_auth)
+):
     """
     Complete a multipart S3 upload after all parts have been uploaded
     """
     try:
+        ensure_search_ready()
         if s3_client is None:
             raise HTTPException(
                 status_code=503,
